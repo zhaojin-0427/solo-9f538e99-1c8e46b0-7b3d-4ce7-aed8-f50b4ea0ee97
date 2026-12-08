@@ -1,7 +1,7 @@
 services:
   subtitle-api:
     build: .
-    image: hearing-subtitle-api:1.0.0
+    image: hearing-subtitle-api:1.1.0
     container_name: hearing-subtitle-api
     ports:
       - "8000:8000"

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -17,15 +18,22 @@ from . import service
 from .config import settings
 from .db import open_db
 from .schemas import (
+    CallRequest,
+    CallResult,
     ChunkOut,
+    ConfirmRequest,
+    ConfirmResult,
     EditResult,
     EntryCreate,
     EntryEdit,
     EntryOut,
     EntryResult,
+    QueueRegister,
+    QueueState,
     SessionCreate,
     SessionOut,
     SessionState,
+    TicketOut,
     TurnCreate,
     TurnEndResult,
     TurnOut,
@@ -42,10 +50,12 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="社区听证会字幕匿名发布服务",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "速记员逐条录入字幕；系统按会前姓名表自动遮盖全名，"
         "支持跨条姓名、流式发布、候播稿修改与观众按序号续取。"
+        "居民按立场（赞成/反对）报名领候场号，主持人预叫下一位候场，"
+        "收轮后凭预叫结果确认为该号开新字幕轮。"
     ),
     lifespan=lifespan,
 )
@@ -115,6 +125,66 @@ async def release_pending(turn_id: int, conn=Depends(db)):
             raise service.ServiceError(404, "轮次不存在")
         async with await service.session_lock(turn["session_id"]):
             return await service.release_pending(conn, turn_id)
+    except service.ServiceError as err:
+        _raise(err)
+
+
+# ---------------- 叫号 ----------------
+
+
+@app.post("/sessions/{session_id}/queue", response_model=TicketOut, tags=["叫号"],
+          summary="居民报名：填立场（赞成/反对），领取候场号")
+async def register_queue(session_id: int, body: QueueRegister, conn=Depends(db)):
+    try:
+        async with await service.session_lock(session_id):
+            return await service.register_ticket(
+                conn, session_id, body.resident, body.stance
+            )
+    except service.ServiceError as err:
+        _raise(err)
+
+
+@app.get("/sessions/{session_id}/queue", response_model=QueueState, tags=["叫号"],
+         summary="查看候场队列、当前预叫、轮换依据与下一应叫人选")
+async def get_queue(session_id: int, conn=Depends(db)):
+    try:
+        return await service.queue_state(conn, session_id)
+    except service.ServiceError as err:
+        _raise(err)
+
+
+@app.post("/sessions/{session_id}/queue/call", response_model=CallResult,
+          tags=["叫号"],
+          summary="预叫下一位到麦克风旁候场（当前轮照常录字幕）")
+async def call_next(
+    session_id: int, body: Optional[CallRequest] = None, conn=Depends(db)
+):
+    try:
+        async with await service.session_lock(session_id):
+            return await service.call_next(
+                conn, session_id, recall=body.recall if body else False
+            )
+    except service.ServiceError as err:
+        _raise(err)
+
+
+@app.post("/sessions/{session_id}/queue/{ticket_no}/confirm",
+          response_model=ConfirmResult, tags=["叫号"],
+          summary="收轮后凭预叫结果确认：为该号开新字幕轮（幂等）")
+async def confirm_ticket(
+    session_id: int,
+    ticket_no: int,
+    body: Optional[ConfirmRequest] = None,
+    conn=Depends(db),
+):
+    try:
+        async with await service.session_lock(session_id):
+            return await service.confirm_ticket(
+                conn,
+                session_id,
+                ticket_no,
+                honor_stale=body.honor_stale if body else False,
+            )
     except service.ServiceError as err:
         _raise(err)
 

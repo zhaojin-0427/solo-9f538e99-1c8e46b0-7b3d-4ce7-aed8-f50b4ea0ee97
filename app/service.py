@@ -558,3 +558,226 @@ async def session_state(conn: aiosqlite.Connection, session_id: int) -> dict[str
         "open_turn": _turn_dict(turn_row) if turn_row else None,
         "last_seq": await _last_seq(conn, session_id),
     }
+
+
+# ---------------- 叫号队列 ----------------
+#
+# 状态机：waiting --预叫--> called --确认开轮--> served（出队，不可回退）。
+# 轮换依据 = 最近一次 status='served' 的号的立场，直接由队列表推导，
+# 只有确认开轮成功才改变；预叫、确认失败都不动它。
+
+STANCE_FOR = "赞成"
+STANCE_AGAINST = "反对"
+
+
+def _ticket_dict(row: aiosqlite.Row) -> dict[str, Any]:
+    return {
+        "ticket_no": row["ticket_no"],
+        "resident": row["resident"],
+        "stance": row["stance"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "called_at": row["called_at"],
+        "turn_id": row["served_turn_id"],
+    }
+
+
+async def _get_ticket(
+    conn: aiosqlite.Connection, session_id: int, ticket_no: int
+) -> Optional[aiosqlite.Row]:
+    return await fetch_one(
+        conn,
+        "SELECT * FROM queue_tickets WHERE session_id = ? AND ticket_no = ?",
+        (session_id, ticket_no),
+    )
+
+
+async def _unserved_tickets(
+    conn: aiosqlite.Connection, session_id: int
+) -> list[aiosqlite.Row]:
+    """尚未凭号开轮的号（候场中 + 已预叫），按报名先后。"""
+    return await fetch_all(
+        conn,
+        "SELECT * FROM queue_tickets WHERE session_id = ? AND status != 'served' "
+        "ORDER BY ticket_no",
+        (session_id,),
+    )
+
+
+async def _last_served_stance(
+    conn: aiosqlite.Connection, session_id: int
+) -> Optional[str]:
+    row = await fetch_one(
+        conn,
+        "SELECT stance FROM queue_tickets WHERE session_id = ? AND status = 'served' "
+        "ORDER BY ticket_no DESC LIMIT 1",
+        (session_id,),
+    )
+    return row["stance"] if row else None
+
+
+def _pick_next(
+    unserved: list[aiosqlite.Row], last_served_stance: Optional[str]
+) -> Optional[aiosqlite.Row]:
+    """按轮换规则选出当前应叫的号（``unserved`` 已按报名先后排序）。
+
+    - 双方都有人等：叫上次凭号开轮的另一方中最早报名者；
+    - 只有一方有人，或还没凭号开过轮：叫最早报名者。
+    """
+    if not unserved:
+        return None
+    stances = {r["stance"] for r in unserved}
+    if last_served_stance is not None and len(stances) == 2:
+        other = STANCE_AGAINST if last_served_stance == STANCE_FOR else STANCE_FOR
+        return next(r for r in unserved if r["stance"] == other)
+    return unserved[0]
+
+
+async def register_ticket(
+    conn: aiosqlite.Connection, session_id: int, resident: str, stance: str
+) -> dict[str, Any]:
+    if await get_session(conn, session_id) is None:
+        raise ServiceError(404, "场次不存在")
+    resident = resident.strip()
+    if not resident:
+        raise ServiceError(422, "居民称呼不能为空")
+    row = await fetch_one(
+        conn,
+        "SELECT COALESCE(MAX(ticket_no), 0) AS m FROM queue_tickets "
+        "WHERE session_id = ?",
+        (session_id,),
+    )
+    ticket_no = (row["m"] if row else 0) + 1
+    await conn.execute(
+        "INSERT INTO queue_tickets(session_id, ticket_no, resident, stance) "
+        "VALUES (?, ?, ?, ?)",
+        (session_id, ticket_no, resident, stance),
+    )
+    await conn.commit()
+    ticket = await _get_ticket(conn, session_id, ticket_no)
+    return _ticket_dict(ticket)  # type: ignore[arg-type]
+
+
+async def queue_state(conn: aiosqlite.Connection, session_id: int) -> dict[str, Any]:
+    if await get_session(conn, session_id) is None:
+        raise ServiceError(404, "场次不存在")
+    unserved = await _unserved_tickets(conn, session_id)
+    waiting = [r for r in unserved if r["status"] == "waiting"]
+    called = next((r for r in unserved if r["status"] == "called"), None)
+    last = await _last_served_stance(conn, session_id)
+    pick = _pick_next(unserved, last)
+    return {
+        "waiting": [_ticket_dict(r) for r in waiting],
+        "called": _ticket_dict(called) if called else None,
+        "last_served_stance": last,
+        "next_candidate": _ticket_dict(pick) if pick else None,
+    }
+
+
+async def call_next(
+    conn: aiosqlite.Connection, session_id: int, recall: bool
+) -> dict[str, Any]:
+    """预叫下一位。只改候场号状态，不影响当前开放轮录字幕。"""
+    if await get_session(conn, session_id) is None:
+        raise ServiceError(404, "场次不存在")
+    called = await fetch_one(
+        conn,
+        "SELECT * FROM queue_tickets WHERE session_id = ? AND status = 'called' "
+        "ORDER BY ticket_no LIMIT 1",
+        (session_id,),
+    )
+    if called is not None and not recall:
+        raise ServiceError(
+            409,
+            f"已有预叫 {called['ticket_no']} 号未确认；请先确认，"
+            "或以 recall=true 作废原预叫重新叫号",
+        )
+    unserved = await _unserved_tickets(conn, session_id)
+    last = await _last_served_stance(conn, session_id)
+    pick = _pick_next(unserved, last)
+    if pick is None:
+        raise ServiceError(409, "当前无人候场")
+    recalled_no: Optional[int] = None
+    if called is not None and called["ticket_no"] != pick["ticket_no"]:
+        # 重叫且优先人选已变：原预叫作废重回候场
+        await conn.execute(
+            "UPDATE queue_tickets SET status = 'waiting', called_at = NULL "
+            "WHERE id = ?",
+            (called["id"],),
+        )
+        recalled_no = called["ticket_no"]
+    if called is None or called["ticket_no"] != pick["ticket_no"]:
+        await conn.execute(
+            "UPDATE queue_tickets SET status = 'called', "
+            "called_at = datetime('now') WHERE id = ?",
+            (pick["id"],),
+        )
+    await conn.commit()
+    ticket = await _get_ticket(conn, session_id, pick["ticket_no"])
+    return {"ticket": _ticket_dict(ticket), "recalled_ticket_no": recalled_no}  # type: ignore[arg-type]
+
+
+async def confirm_ticket(
+    conn: aiosqlite.Connection,
+    session_id: int,
+    ticket_no: int,
+    honor_stale: bool,
+) -> dict[str, Any]:
+    """收轮后凭预叫结果确认：为该号开新字幕轮。
+
+    幂等：开轮成功后该号即出队，之后（含收轮、进程重启后）再确认只回原轮号。
+    任何失败都不出队、不改轮换依据；开轮与出队在同一事务里完成。
+    """
+    if await get_session(conn, session_id) is None:
+        raise ServiceError(404, "场次不存在")
+    ticket = await _get_ticket(conn, session_id, ticket_no)
+    if ticket is None:
+        raise ServiceError(404, "候场号不存在")
+    if ticket["status"] == "served":
+        turn = await _get_turn(conn, ticket["served_turn_id"])
+        return {
+            "turn": _turn_dict(turn),  # type: ignore[arg-type]
+            "ticket": _ticket_dict(ticket),
+            "reused": True,
+        }
+    if ticket["status"] != "called":
+        raise ServiceError(409, "该号尚未被预叫，请先叫号")
+    if await _get_open_turn(conn, session_id) is not None:
+        raise ServiceError(
+            409,
+            "当前字幕轮尚未结束：请先收轮，再凭预叫结果确认开轮"
+            "（本次确认无效，队列与轮换依据保持不变）",
+        )
+    # 优先人选核对：预叫后若原本空着的一方有人报名，当前应叫者可能已变
+    unserved = await _unserved_tickets(conn, session_id)
+    last = await _last_served_stance(conn, session_id)
+    pick = _pick_next(unserved, last)
+    if pick is not None and pick["ticket_no"] != ticket_no and not honor_stale:
+        raise ServiceError(
+            409,
+            f"优先人选已变为 {pick['ticket_no']} 号（{pick['resident']}）："
+            "请重新叫号；若需兑现原叫号，请以 honor_stale=true 再次确认",
+        )
+    row = await fetch_one(
+        conn,
+        "SELECT COALESCE(MAX(turn_no), 0) AS m FROM turns WHERE session_id = ?",
+        (session_id,),
+    )
+    turn_no = (row["m"] if row else 0) + 1
+    cur = await conn.execute(
+        "INSERT INTO turns(session_id, turn_no, speaker) VALUES (?, ?, ?)",
+        (session_id, turn_no, ticket["resident"]),
+    )
+    turn_id = cur.lastrowid
+    await conn.execute(
+        "UPDATE queue_tickets SET status = 'served', served_turn_id = ? WHERE id = ?",
+        (turn_id, ticket["id"]),
+    )
+    await conn.commit()
+    turn = await _get_turn(conn, turn_id)
+    ticket = await _get_ticket(conn, session_id, ticket_no)
+    return {
+        "turn": _turn_dict(turn),  # type: ignore[arg-type]
+        "ticket": _ticket_dict(ticket),  # type: ignore[arg-type]
+        "reused": False,
+    }

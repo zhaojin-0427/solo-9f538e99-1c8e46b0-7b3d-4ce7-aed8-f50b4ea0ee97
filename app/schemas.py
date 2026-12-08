@@ -45,6 +45,35 @@ class EntryEdit(BaseModel):
     )
 
 
+# ---------------- 叫号 ----------------
+
+Stance = Literal["赞成", "反对"]
+
+
+class QueueRegister(BaseModel):
+    resident: str = Field(
+        ..., min_length=1,
+        description="居民称呼（主持人唱号、速记员备注用）", examples=["居民甲"],
+    )
+    stance: Stance = Field(..., description="立场：赞成 或 反对")
+
+
+class CallRequest(BaseModel):
+    recall: bool = Field(
+        False,
+        description="已有预叫未确认时：True=作废原预叫、按当前队列重新叫号；"
+                    "False（默认）=报错提示",
+    )
+
+
+class ConfirmRequest(BaseModel):
+    honor_stale: bool = Field(
+        False,
+        description="预叫后优先人选已变化时：True=仍兑现原叫号；"
+                    "False（默认）=报错提示主持人重叫",
+    )
+
+
 # ---------------- 响应 ----------------
 
 
@@ -117,3 +146,44 @@ class SessionState(BaseModel):
     session: SessionOut
     open_turn: Optional[TurnOut]
     last_seq: int
+
+
+# ---------------- 叫号 ----------------
+
+
+class TicketOut(BaseModel):
+    ticket_no: int = Field(description="候场号（场内从 1 递增，即报名先后）")
+    resident: str
+    stance: Stance
+    status: Literal["waiting", "called", "served"] = Field(
+        description="waiting=候场中；called=已预叫待确认；served=已凭号开轮（出队）"
+    )
+    created_at: str
+    called_at: Optional[str]
+    turn_id: Optional[int] = Field(description="served 后凭该号开出的字幕轮 id")
+
+
+class QueueState(BaseModel):
+    waiting: list[TicketOut] = Field(description="候场中的号（按报名先后）")
+    called: Optional[TicketOut] = Field(description="当前已预叫、待确认的号")
+    last_served_stance: Optional[Stance] = Field(
+        description="上次凭号开轮的一方（轮换依据；从未凭号开轮则为空）"
+    )
+    next_candidate: Optional[TicketOut] = Field(
+        description="按轮换规则当前应叫的号（含已预叫者）"
+    )
+
+
+class CallResult(BaseModel):
+    ticket: TicketOut = Field(description="本次预叫的号")
+    recalled_ticket_no: Optional[int] = Field(
+        description="因 recall=true 被作废、重回候场的原预叫号"
+    )
+
+
+class ConfirmResult(BaseModel):
+    turn: TurnOut = Field(description="为该号开出的字幕轮")
+    ticket: TicketOut
+    reused: bool = Field(
+        description="True=该号此前已成功开轮，本次只回原轮号（幂等，收轮/重启后亦同）"
+    )

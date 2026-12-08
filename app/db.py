@@ -8,6 +8,7 @@
 - ``entries``       速记员录入的原始字幕（保留原稿与改稿历史）
 - ``chunks``        已发布给观众的字幕块（全库按场次独立连续编号）
 - ``edit_attempts`` 改稿尝试审计（成功/退回均留痕，退回时保留原稿）
+- ``queue_tickets`` 居民报名领取的候场号（叫号、出队、凭号开轮全程留痕）
 
 原稿与已发布字幕全部落盘 SQLite（WAL 模式），进程重启不丢数据。
 """
@@ -78,6 +79,19 @@ CREATE TABLE IF NOT EXISTS edit_attempts (
     accepted INTEGER NOT NULL,
     reason TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS queue_tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    ticket_no INTEGER NOT NULL,                    -- 候场号：场内从 1 递增，即报名先后
+    resident TEXT NOT NULL,                        -- 居民称呼（主持人唱号、速记备注用）
+    stance TEXT NOT NULL,                          -- 立场：赞成 / 反对
+    status TEXT NOT NULL DEFAULT 'waiting',        -- waiting / called / served
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    called_at TEXT,                                -- 最近一次被预叫的时间
+    served_turn_id INTEGER REFERENCES turns(id),   -- 凭该号开出的字幕轮（出队依据，重启后仍可回溯）
+    UNIQUE(session_id, ticket_no)
 );
 """
 
